@@ -49,56 +49,369 @@ WORKERS = 16        # questions answered at the same time
 # The analyst's first instructions. You may change them, but remember: we
 # grade on another desk, so do not write this desk's house style here.
 INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
+    "You are an analyst at an equity research desk. You answer short questions "
+    "about a company's annual report using the table and the notes. Find the "
+    "exact line item and the years the question asks about, read the figures "
+    "with their signs, and apply the desk's convention for that kind of question. "
+    "Give the final number without rounding."
 )
 
-# The reply format is added after the instructions on every call.
+# The reply format is added after the instructions on every call.  Asking for
+# the arithmetic formula as well as the number lets the provided calculator
+# evaluate the expression exactly, which protects the analyst from slips in
+# long divisions.  The answer field is kept as a fallback.
 ANSWER_FORMAT = """
-Reply with JSON only: {"answer": <a number>}
-Give amounts in the units of the table (no $ or commas) and percentages as a
-number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
+Reply with JSON only, in exactly this shape:
+{"formula": "<one arithmetic expression using the exact numbers from the report>", "answer": <the number>}
+Rules for "formula": use only numbers, decimal points and + - * / ** ( ). No words, no $ signs, no % signs, no thousand separators. For a square root write **(0.5); for an n-th root write **(1/n). The formula must be the single expression that produces your answer under the instructions above.
+"answer" is the value of that formula. Give amounts in the units of the table (no $ or commas) and percentages as a number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
+
+
+def _formula_to_number(raw: Any) -> float | None:
+    """Turn the analyst's formula into a number with the provided calc()."""
+    text = str(raw).strip()
+    for old, new in (("\u2212", "-"), ("\u2013", "-"), ("\u2014", "-"),
+                     ("\u00d7", "*"), ("\u00f7", "/"), ("^", "**")):
+        text = text.replace(old, new)
+    text = text.replace("$", "").replace("%", "").replace(",", "")
+    if "=" in text:
+        text = text.split("=")[-1]
+    text = text.strip().strip("`").strip()
+    if not text or len(text) > 500:
+        return None
+    value = calc(text)
+    if value is None or value != value or value in (float("inf"), float("-inf")):
+        return None
+    return value
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
     """Answer ONE question with the given instructions; return a number.
 
-    ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
+    The model returns a formula and a number.  The formula is evaluated with
+    calc() (the provided exact calculator); the number is a fallback when the
+    formula cannot be parsed.
     """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
+    reply = ask(llm, (instructions or "").strip() + "\n\n" + ANSWER_FORMAT,
                 item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    data = parse_json(reply)
+    value = None
+    formula = data.get("formula")
+    if isinstance(formula, str) and formula.strip():
+        value = _formula_to_number(formula)
+    if value is None:
+        value = to_float(data.get("answer"))
+    return value
+
+
+_KINDS = ("change", "growth", "share", "by how much", "average", "ratio")
+
+_OPTIMIZER_SYSTEM = (
+    "You are an expert in writing instructions for a language-model financial "
+    "analyst. You read the analyst's mistakes on a desk's answered questions, "
+    "work out the desk's unwritten house style from them, and rewrite the "
+    "analyst's instructions. You always reply with valid JSON only."
+)
+
+
+def _kind(question: str) -> str:
+    """Classify a question into one of the six fixed kinds (or other)."""
+    q = re.sub(r"\s+", " ", (question or "").strip().lower())
+    if q.startswith("what was the change in"):
+        return "change"
+    if q.startswith("what was the growth in"):
+        return "growth"
+    if "as a share of" in q:
+        return "share"
+    if q.startswith("by how much"):
+        return "by how much"
+    if q.startswith("what was the average"):
+        return "average"
+    if q.startswith("what was the ratio of"):
+        return "ratio"
+    return "other"
+
+
+def _group_rows(rows: list[dict]) -> dict[str, dict]:
+    """Count right/wrong answers per question kind and keep the wrong rows."""
+    out = {k: {"n": 0, "correct": 0, "wrong": []} for k in list(_KINDS) + ["other"]}
+    for r in rows:
+        k = _kind(r.get("question", ""))
+        out[k]["n"] += 1
+        if r.get("correct"):
+            out[k]["correct"] += 1
+        else:
+            out[k]["wrong"].append(r)
+    return out
+
+
+def _spread(seq: list, k: int, offset: int = 0) -> list:
+    """k items spread over seq, starting at offset (rotating), no duplicates."""
+    n = len(seq)
+    if n <= k:
+        return list(seq)
+    start = offset % n
+    rot = list(seq[start:]) + list(seq[:start])
+    return [rot[int(i * n / k)] for i in range(k)]
+
+
+def _select_mistakes(rows: list[dict], base: int = 2, cap: int = 14,
+                     offset: int = 0) -> list[dict]:
+    """Pick a few mistakes of each kind, not many of one kind."""
+    groups = _group_rows(rows)
+    order = sorted([k for k in _KINDS if groups[k]["wrong"]],
+                   key=lambda k: -len(groups[k]["wrong"]))
+    chosen: list[dict] = []
+    seen: set[str] = set()
+    for k in order:                                   # 2 per wrong kind first
+        for r in _spread(groups[k]["wrong"], base, offset):
+            if len(chosen) < cap and r["id"] not in seen:
+                chosen.append(r)
+                seen.add(r["id"])
+    for k in order:                                   # then one extra for the biggest kinds
+        if len(chosen) >= cap:
+            break
+        wrong = groups[k]["wrong"]
+        if len(wrong) > base:
+            for r in _spread(wrong, base + 1, offset + 1):
+                if r["id"] not in seen:
+                    chosen.append(r)
+                    seen.add(r["id"])
+                    break
+    return chosen
+
+
+def _build_optimizer_prompt(current: str, learn_rows: list[dict], round_no: int,
+                            history: list[dict], offset: int) -> str:
+    """The optimizer prompt: stats, diverse mistakes, how to diagnose, format."""
+    groups = _group_rows(learn_rows)
+    lines = [
+        f"ROUND {round_no}. Improve the analyst instructions below. The analyst "
+        "receives only these instructions and one report extract per question, "
+        "and answers thousands of questions for this desk.",
+        "",
+        "CURRENT ANALYST INSTRUCTIONS",
+        "<<<",
+        current.strip(),
+        ">>>",
+        "",
+        "PERFORMANCE ON LEARN.JSON (last quarter's answered questions; the desk's "
+        "answer is the ground truth):",
+    ]
+    for k in list(_KINDS) + ["other"]:
+        g = groups[k]
+        if g["n"] == 0:
+            continue
+        if g["wrong"]:
+            lines.append(f"- {k}: {g['n']} questions, {g['correct']} correct, "
+                         f"{len(g['wrong'])} WRONG")
+        else:
+            lines.append(f"- {k}: {g['n']} questions, {g['correct']} correct "
+                         "(all correct; do not change this rule)")
+    lines += [
+        "",
+        "A desk's house style is unwritten but consistent: every question of the "
+        "same kind follows the same convention on this desk. The kinds marked "
+        "all correct already match the desk; leave them alone. For each wrong "
+        "kind, work out the convention from several examples.",
+        "",
+    ]
+    chosen = _select_mistakes(learn_rows, base=2, cap=14, offset=offset)
+    lines.append(f"EXAMPLES OF MISTAKES ({len(chosen)} shown, different kinds):")
+    for r in chosen:
+        lines.append("")
+        lines.append(mistake_text(r))
+    lines += [
+        "",
+        "HOW TO DIAGNOSE",
+        "The six question kinds are fixed, but the convention for each kind "
+        "varies from desk to desk. Common alternatives to test against the "
+        "numbers above:",
+        "- change (\"What was the change in X from Y1 to Y2?\"): the absolute "
+        "change X2-X1, or the percentage change (X2-X1)/X1*100; the sign may "
+        "be signed or a magnitude.",
+        "- growth (\"What was the growth in X from Y1 to Y2?\"): the total "
+        "percentage change over the whole period, or the compound annual "
+        "growth rate ((X2/X1)**(1/n)-1)*100 where n is the number of years "
+        "between Y1 and Y2 (e.g. n=2 for 2017 to 2019, n=4 for 2015 to 2019).",
+        "- share (\"How did A as a share of B change from Y1 to Y2?\"): the "
+        "change in percentage points (A2/B2-A1/B1)*100, or the relative "
+        "percentage change of the share ((A2/B2)/(A1/B1)-1)*100.",
+        "- by how much (\"By how much did X increase/decrease from Y1 to "
+        "Y2?\"): the absolute amount or a percentage; the sign may follow the "
+        "direction word or be a positive magnitude.",
+        "- average: usually the simple mean of the named years' values; check "
+        "the examples for whether something else is done.",
+        "- ratio (\"What was the ratio of A to B in Y?\"): A/B, B/A, or "
+        "(A/B)*100.",
+        "Check your hypothesis by computing it on at least two of the shown "
+        "mistakes. If the analyst's number has the right size but the wrong "
+        "scale or sign, look for a missing *100 or a sign convention. Be "
+        "careful with negative starting values and with words like increase / "
+        "decrease.",
+        "",
+        "WHAT TO WRITE",
+        "Write complete replacement instructions for the analyst. Requirements:",
+        "1. Include a clear rule for every one of the six kinds: the exact "
+        "formula, what each symbol means, and the sign convention.",
+        "2. Rules must be general for a kind of question. Never mention a "
+        "company, a specific line item, or a number from the examples.",
+        "3. Never tell the analyst to round. Say to keep full precision.",
+        "4. Do not describe the JSON output format; the harness adds it.",
+        "5. Keep it concise and unambiguous, about 150-350 words. Plain text "
+        "with short lines or bullets, no markdown headers.",
+        "",
+        "Reply with JSON only, no markdown fences:",
+        '{"diagnosis": "one short sentence per wrong kind naming the rule you inferred", '
+        '"instructions": "the complete new analyst instructions"}',
+    ]
+    if history:
+        lines.insert(2, "Previous rounds: " + "; ".join(
+            f"round {h.get('round')}: candidate check {h.get('check_score')}, "
+            f"kept={h.get('kept')}" for h in history[-3:]))
+    return "\n".join(lines)
+
+
+def _extract_instructions(reply: str) -> str:
+    """Pull the new instructions out of the optimizer's JSON reply."""
+    if not isinstance(reply, str) or not reply.strip():
+        return ""
+    text = ""
+    obj = parse_json(reply)
+    if isinstance(obj, dict) and isinstance(obj.get("instructions"), str):
+        text = obj["instructions"]
+    if len(text.strip()) < 30:
+        raw = reply.strip()
+        m = re.search(r"```(?:json|text|markdown)?\s*(.*?)```", raw, re.S)
+        if m:
+            raw = m.group(1).strip()
+        try:
+            obj2 = json.loads(raw)
+            if isinstance(obj2, dict) and isinstance(obj2.get("instructions"), str):
+                text = obj2["instructions"]
+        except Exception:
+            pass
+    if len(text.strip()) < 30:
+        raw = reply.strip()
+        if not raw.startswith("{") and len(raw) < 6000:
+            text = raw
+    text = (text or "").strip().strip('"').strip()
+    if len(text) < 30 or len(text) > 8000:
+        return ""
+    return text
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             max_rounds: int = MAX_ROUNDS) -> tuple[str, list[dict]]:
-    """Your self-improving loop. Return (best instructions, history).
+    """Self-improving loop: hill-climb with sampled rewrites and a check gate.
 
-    ``learn`` and ``check`` are lists of answered questions: each item has
-    "id", "report", "question" and "answer" (the desk's correct number).
-
-    Useful helpers (provided below):
-        score(llm, instructions, items)  -> (accuracy %, rows), one row per
-            question: "id", "question", "report", "model_answer",
-            "correct_answer", "correct" (1 or 0)
-        mistake_text(row)  -> one wrong row as text for the optimizer
-        ask(llm, system, user)  -> the model's reply as text
-
-    Suggested steps (Tutorial 11, Part 3):
-        1. score INITIAL_INSTRUCTIONS on learn and on check
-        2. show some mistakes to llm_creative (your optimizer prompt) and
-           ask for better instructions
-        3. score the new instructions on check; keep them only if better
-        4. repeat up to max_rounds times
-
-    history: one dictionary per round, e.g.
-        {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
+    Each round: show the current best instructions plus a diverse sample of
+    its mistakes on learn.json to the optimizer (llm_creative); score each
+    candidate on check.json; keep the best candidate only if it beats the
+    current best (by a margin after round 1). Stop at max_rounds, once the
+    check score reaches 99.5+, when two rounds in a row fail to improve, or
+    before the 1,500-call budget is exhausted.
     """
-    ### YOUR CODE HERE
+    start_calls = llm.calls()
+    budget = 1480                                 # leave a safety margin under 1,500
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+
+    def spent() -> int:
+        return llm.calls() - start_calls
+
+    best = INITIAL_INSTRUCTIONS
+    best_check, _ = score(llm, best, check)
+    print(f"[improve] round 0: initial check score {best_check:.1f} "
+          f"({spent()} calls)")
+    learn_rows: list[dict] | None = None
+    stale = True                                  # learn_rows useless after best changes
+    no_improve = 0
+
+    for round_no in range(1, max_rounds + 1):
+        if stale or learn_rows is None:
+            if spent() + len(learn) > budget:
+                print("[improve] stop: not enough calls to score learn")
+                break
+            _, learn_rows = score(llm, best, learn)
+            stale = False
+        wrong = sum(1 for r in learn_rows if not r.get("correct"))
+        print(f"[improve] round {round_no}: learn accuracy "
+              f"{100 * (len(learn_rows) - wrong) / max(len(learn_rows), 1):.1f}%, "
+              f"{wrong} wrong, best check {best_check:.1f}")
+        if wrong == 0 and best_check >= 99.5:
+            print("[improve] stop: learn and check are both perfect")
+            break
+
+        remaining = budget - spent()
+        n_candidates = 2 if remaining >= 300 else 1
+        if remaining < 110:
+            print("[improve] stop: budget exhausted")
+            break
+
+        candidates: list[tuple[str, int]] = []
+        for ci in range(n_candidates):
+            prompt = _build_optimizer_prompt(best, learn_rows, round_no, history,
+                                             offset=(round_no * 7 + ci * 3))
+            reply = ask(llm_creative, _OPTIMIZER_SYSTEM, prompt)
+            cand = _extract_instructions(reply)
+            if not cand:
+                print(f"  candidate {ci + 1}: no usable reply from optimizer")
+                continue
+            if any(cand == old for old, _ in candidates):
+                continue
+            candidates.append((cand, ci))
+        if not candidates:
+            history.append({"round": round_no, "check_score": round(best_check, 2),
+                            "kept": False, "best_check_score": round(best_check, 2),
+                            "instructions": best, "candidate_scores": "",
+                            "learn_wrong": wrong})
+            no_improve += 1
+            if no_improve >= 2:
+                break
+            continue
+
+        scored: list[tuple[float, str, int]] = []
+        for cand, ci in candidates:
+            if spent() + len(check) > budget:
+                print("  stop scoring candidates: budget")
+                break
+            cs, _ = score(llm, cand, check)
+            scored.append((cs, cand, ci))
+            print(f"  candidate {ci + 1}: check score {cs:.1f}")
+        if not scored:
+            no_improve += 1
+            if no_improve >= 2:
+                break
+            continue
+
+        cs, cand, ci = max(scored, key=lambda x: x[0])
+        margin = 0.0 if round_no == 1 else 1.0     # one question of 100 may be luck
+        kept = (cs > best_check) if margin == 0.0 else (cs >= best_check + margin)
+        if kept:
+            best, best_check = cand, cs
+            stale = True
+            no_improve = 0
+        else:
+            no_improve += 1
+        history.append({
+            "round": round_no,
+            "check_score": round(float(cs), 2),
+            "kept": bool(kept),
+            "best_check_score": round(float(best_check), 2),
+            "instructions": cand,
+            "candidate_scores": ";".join(f"{x[0]:.1f}" for x in scored),
+            "learn_wrong": wrong,
+        })
+        if best_check >= 99.5:
+            print("[improve] stop: check score reached 99.5+")
+            break
+        if no_improve >= 2:
+            print("[improve] stop: two rounds without improvement")
+            break
+
+    print(f"[improve] done: best check {best_check:.1f}, {spent()} calls, "
+          f"{len(history)} rounds")
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
